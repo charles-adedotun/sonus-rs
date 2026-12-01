@@ -794,7 +794,7 @@ impl MdnsDacpAdvertiser {
     /// Create a new advertiser definition.
     pub fn new(dacp_id: &str, port: u16) -> Self {
         let hostname = std::env::var("HOSTNAME")
-            .unwrap_or_else(|_| "homelab".to_string())
+            .unwrap_or_else(|_| "sonus-host".to_string())
             .replace(".local", "");
         Self {
             dacp_id: dacp_id.to_string(),
@@ -1227,7 +1227,8 @@ mod tests {
 
     #[test]
     fn test_build_and_parse_dacp_mdns_response() {
-        let resp = build_dacp_mdns_response(42, "484F4D454C414231", 3689, "homelab", "192.0.2.10");
+        let resp =
+            build_dacp_mdns_response(42, "534F4E5553525331", 3689, "sonus-host", "192.0.2.10");
         assert_eq!(&resp[0..2], &42u16.to_be_bytes()); // ID
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
         assert_eq!(flags & 0x8400, 0x8400); // QR=1, AA=1
@@ -1238,7 +1239,7 @@ mod tests {
         // 1. PTR record
         assert_eq!(records[0].rtype, TYPE_PTR);
         let (ptr_target, _) = parse_dns_name(&resp, records[0].rdata_offset).unwrap();
-        assert_eq!(ptr_target, "iTunes_Ctrl_484F4D454C414231._dacp._tcp.local");
+        assert_eq!(ptr_target, "iTunes_Ctrl_534F4E5553525331._dacp._tcp.local");
 
         // 2. SRV record
         assert_eq!(records[1].rtype, TYPE_SRV);
@@ -1248,7 +1249,7 @@ mod tests {
         ]);
         assert_eq!(srv_port, 3689);
         let (srv_target, _) = parse_dns_name(&resp, records[1].rdata_offset + 6).unwrap();
-        assert_eq!(srv_target, "homelab.local");
+        assert_eq!(srv_target, "sonus-host.local");
 
         // 3. TXT record
         assert_eq!(records[2].rtype, TYPE_TXT);

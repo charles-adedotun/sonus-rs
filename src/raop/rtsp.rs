@@ -18,8 +18,9 @@ use crate::dacp::dmap::{container_tag, string_tag};
 use crate::error::SonusError;
 use crate::raop::hap::{decode_tlv8, encode_tlv8, hkdf_sha512, HapSession, HapSrpClient, TlvTag};
 use crate::raop::plist::{
-    build_base_setup_plist, build_homepod_stream_setup_plist, parse_base_setup_response,
-    parse_stream_setup_response, SetupStreamResponse,
+    build_base_setup_plist, build_homepod_stream_setup_plist, build_mr_now_playing_plist,
+    build_mr_supported_commands_plist, parse_base_setup_response, parse_stream_setup_response,
+    SetupStreamResponse,
 };
 
 /// Parsed RTSP Response.
@@ -116,8 +117,8 @@ impl RtspClient {
             "{method} {path_str} {protocol}\r\n\
              CSeq: {current_cseq}\r\n\
              User-Agent: AirPlay/550.10\r\n\
-             Client-Instance: 484F4D454C414231\r\n\
-             DACP-ID: 484F4D454C414231\r\n\
+             Client-Instance: 534F4E5553525331\r\n\
+             DACP-ID: 534F4E5553525331\r\n\
              Active-Remote: 1986535575\r\n"
         );
 
@@ -491,15 +492,26 @@ impl RtspClient {
             .await
     }
 
-    /// Sends active media title, artist, and album to the HomePod via RAOP DMAP SET_PARAMETER.
+    /// Sends `updateMRSupportedCommands` binary plist over `POST /command` to enable HomePod top-surface touch controls.
+    pub async fn send_mr_supported_commands(&mut self) -> Result<RtspResponse, SonusError> {
+        let bplist = build_mr_supported_commands_plist()?;
+        let extra_headers = [("Content-Type", "application/x-apple-binary-plist")];
+        self.exchange("POST", "/command", &extra_headers, Some(&bplist))
+            .await
+    }
+
+    /// Sends `updateMRNowPlayingInfo` binary plist over `POST /command` to sync playback rate (`1.0` = playing, `0.0` = paused) and track info.
     pub async fn send_mr_now_playing(
         &mut self,
         title: &str,
         artist: &str,
         album: &str,
-        _rate: f64,
+        rate: f64,
     ) -> Result<RtspResponse, SonusError> {
-        self.set_metadata(0, 0, title, artist, album).await
+        let bplist = build_mr_now_playing_plist(title, artist, album, rate)?;
+        let extra_headers = [("Content-Type", "application/x-apple-binary-plist")];
+        self.exchange("POST", "/command", &extra_headers, Some(&bplist))
+            .await
     }
 
     /// Adjust volume on HomePod via SET_PARAMETER.
