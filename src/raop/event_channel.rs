@@ -178,14 +178,14 @@ fn extract_command_code(root: &plist::Dictionary) -> Option<u32> {
     ];
 
     for key in &keys {
-        if let Some(v) = root.get(*key).and_then(parse_val) {
+        if let Some(v) = root.get(key).and_then(parse_val) {
             return Some(v);
         }
     }
 
     if let Some(params) = root.get("params").and_then(|v| v.as_dictionary()) {
         for key in &keys {
-            if let Some(v) = params.get(*key).and_then(parse_val) {
+            if let Some(v) = params.get(key).and_then(parse_val) {
                 return Some(v);
             }
         }
@@ -193,7 +193,7 @@ fn extract_command_code(root: &plist::Dictionary) -> Option<u32> {
 
     if let Some(val_dict) = root.get("value").and_then(|v| v.as_dictionary()) {
         for key in &keys {
-            if let Some(v) = val_dict.get(*key).and_then(parse_val) {
+            if let Some(v) = val_dict.get(key).and_then(parse_val) {
                 return Some(v);
             }
         }
