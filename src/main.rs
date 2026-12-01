@@ -1,7 +1,7 @@
 //! CLI entry point and real-time AirPlay 2 / PipeWire / MPRIS orchestrator for `sonus-rs`.
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 use sonus_rs::config::{SonusConfig, PCM_PACKET_BYTES, SAMPLES_PER_FRAME, SAMPLE_RATE};
 use sonus_rs::dacp::{DacpCommand, DacpServer, PlaybackState};
-use sonus_rs::discovery::{discover_homepods, run_environment_doctor, MdnsDacpAdvertiser};
+use sonus_rs::discovery::{
+    discover_homepods, run_environment_doctor, select_preferred_device, MdnsDacpAdvertiser,
+};
 use sonus_rs::error::SonusError;
 use sonus_rs::mpris::{
     dispatch_mpris_command, dispatch_mpris_seek_seconds, get_active_player_metadata,
@@ -75,9 +77,9 @@ enum Commands {
 
     /// Stream a synthetic stereo sine tone to HomePod using full HAP transient pairing to measure presentation latency
     StreamTone {
-        /// Target HomePod IP address
-        #[arg(short = 'H', long, default_value = "192.168.1.100")]
-        host: String,
+        /// Target HomePod IP address (auto-discovers via mDNS if omitted)
+        #[arg(short = 'H', long)]
+        host: Option<String>,
 
         /// Target HomePod RTSP port
         #[arg(short, long, default_value_t = 7000)]
@@ -94,9 +96,9 @@ enum Commands {
 
     /// Probe HomePod mini RTSP endpoint, verify `/info`, and test HAP transient SRP-6a handshake
     Probe {
-        /// Target HomePod IP address
-        #[arg(short = 'H', long, default_value = "192.168.1.100")]
-        host: String,
+        /// Target HomePod IP address (auto-discovers via mDNS if omitted)
+        #[arg(short = 'H', long)]
+        host: Option<String>,
 
         /// Target HomePod RTSP port
         #[arg(short, long, default_value_t = 7000)]
@@ -115,8 +117,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Daemon { config } => {
-            let conf = load_config(config)?;
-            run_daemon(conf).await?;
+            let explicit_config = config.is_some();
+            let (conf, resolved) = load_config_with_status(config).await?;
+            let allow_rediscovery = !explicit_config && std::env::var("HOMEPOD_IP").is_err();
+            run_daemon(conf, allow_rediscovery, resolved).await?;
         }
 
         Commands::Discover { timeout } => {
@@ -124,12 +128,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Doctor { config } => {
-            let conf = load_config(config)?;
+            let conf = load_config(config).await?;
             run_doctor(&conf).await;
         }
 
         Commands::Status { config } => {
-            let conf = load_config(config)?;
+            let conf = load_config(config).await?;
             run_status(&conf).await;
         }
 
@@ -139,23 +143,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             freq,
             duration,
         } => {
-            run_stream_tone(&host, port, freq, duration).await?;
+            let target_host = match host {
+                Some(h) => h,
+                None => load_config(None).await?.homepod_ip,
+            };
+            run_stream_tone(&target_host, port, freq, duration).await?;
         }
 
         Commands::Probe { host, port } => {
-            run_probe(&host, port).await?;
+            let target_host = match host {
+                Some(h) => h,
+                None => load_config(None).await?.homepod_ip,
+            };
+            run_probe(&target_host, port).await?;
         }
     }
 
     Ok(())
 }
 
-fn load_config(path: Option<String>) -> Result<SonusConfig, SonusError> {
-    if let Some(p) = path {
-        SonusConfig::load_file(p)
-    } else {
-        Ok(SonusConfig::from_env())
+async fn resolve_homepod_via_mdns(conf: &mut SonusConfig, timeout_secs: u64) -> bool {
+    if let Ok(devices) = discover_homepods(timeout_secs).await {
+        if let Some(matched) = select_preferred_device(&devices, &conf.homepod_name) {
+            conf.homepod_ip = matched.ip.clone();
+            conf.homepod_port = matched.port;
+            if !matched.name.is_empty() {
+                conf.homepod_name = matched.name.clone();
+            }
+            if !matched.device_id.is_empty() {
+                conf.homepod_id = matched.device_id.clone();
+            }
+            return true;
+        }
     }
+    false
+}
+
+async fn load_config_with_status(path: Option<String>) -> Result<(SonusConfig, bool), SonusError> {
+    if let Some(p) = path {
+        Ok((SonusConfig::load_file(p)?, true))
+    } else {
+        let mut conf = SonusConfig::from_env();
+        if std::env::var("HOMEPOD_IP").is_err() {
+            let resolved = resolve_homepod_via_mdns(&mut conf, 2).await;
+            Ok((conf, resolved))
+        } else {
+            Ok((conf, true))
+        }
+    }
+}
+
+async fn load_config(path: Option<String>) -> Result<SonusConfig, SonusError> {
+    let (conf, _) = load_config_with_status(path).await?;
+    Ok(conf)
 }
 
 /// Discover HomePod / AirPlay 2 receivers on the LAN.
@@ -251,7 +291,16 @@ async fn run_status(conf: &SonusConfig) {
 }
 
 /// Run production daemon orchestrating DACP server, mDNS advertisement, PipeWire monitor, and AirPlay 2 streaming loop.
-async fn run_daemon(conf: SonusConfig) -> Result<(), SonusError> {
+async fn run_daemon(
+    mut conf: SonusConfig,
+    allow_rediscovery: bool,
+    mut target_resolved: bool,
+) -> Result<(), SonusError> {
+    if !target_resolved && allow_rediscovery {
+        warn!(
+            "No HomePod discovered at startup (network/mDNS may still be initializing); will re-discover via mDNS before connecting."
+        );
+    }
     info!(
         "Starting sonus-rs daemon for HomePod '{}' ({}:{})",
         conf.homepod_name, conf.homepod_ip, conf.homepod_port
@@ -484,6 +533,32 @@ async fn run_daemon(conf: SonusConfig) -> Result<(), SonusError> {
         // Drain any stale volume updates before starting fresh session
         while hw_vol_rx.try_recv().is_ok() {}
 
+        // If startup discovery missed the HomePod (e.g. boot before DHCP/mDNS) or a prior
+        // session failed (e.g. HomePod DHCP IP changed), refresh the endpoint via mDNS first.
+        if allow_rediscovery && !target_resolved {
+            let prev_ip = conf.homepod_ip.clone();
+            let prev_port = conf.homepod_port;
+            if resolve_homepod_via_mdns(&mut conf, 2).await {
+                target_resolved = true;
+                if conf.homepod_ip != prev_ip || conf.homepod_port != prev_port {
+                    info!(
+                        "mDNS re-discovery updated HomePod '{}' target: {}:{} -> {}:{}",
+                        conf.homepod_name, prev_ip, prev_port, conf.homepod_ip, conf.homepod_port
+                    );
+                } else {
+                    info!(
+                        "mDNS re-discovery confirmed HomePod '{}' at {}:{}",
+                        conf.homepod_name, conf.homepod_ip, conf.homepod_port
+                    );
+                }
+            } else {
+                warn!(
+                    "mDNS re-discovery found no HomePod; retrying with {}:{}",
+                    conf.homepod_ip, conf.homepod_port
+                );
+            }
+        }
+
         info!(
             "Active audio detected on '{}'! Connecting to HomePod ({}:{})...",
             conf.sink_name, conf.homepod_ip, conf.homepod_port
@@ -499,6 +574,9 @@ async fn run_daemon(conf: SonusConfig) -> Result<(), SonusError> {
 
         if let Err(e) = session_res {
             warn!("AirPlay 2 streaming session ended: {}", e);
+            if allow_rediscovery {
+                target_resolved = false;
+            }
             tokio::time::sleep(Duration::from_millis(1000)).await;
         } else {
             info!("AirPlay 2 session closed cleanly; returning to idle monitor.");
@@ -677,10 +755,14 @@ async fn run_active_airplay_session(
     });
 
     // 9. Bind UDP audio socket & re-anchor RTP clock to live NTP time right before first packet
-    let audio_socket = UdpSocket::bind("0.0.0.0:0").await?;
-    let target_addr: SocketAddr = format!("{}:{}", conf.homepod_ip, stream_setup.server_data_port)
-        .parse()
-        .map_err(|e| SonusError::Config(format!("Invalid target socket address: {e}")))?;
+    let target_ip: IpAddr = conf.parsed_ip()?;
+    let bind_addr = if target_ip.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let audio_socket = UdpSocket::bind(bind_addr).await?;
+    let target_addr = SocketAddr::new(target_ip, stream_setup.server_data_port);
 
     let session_ssrc = {
         let r = rtsp.lock().await;
@@ -861,10 +943,16 @@ async fn run_stream_tone(
     let start_rtptime = ntp2ts(start_ntp, SAMPLE_RATE);
     let _ = rtsp.flush(0, start_rtptime).await;
 
-    let local_socket = UdpSocket::bind("0.0.0.0:0").await?;
-    let target_addr: SocketAddr = format!("{}:{}", host, setup_resp.server_data_port)
+    let target_ip: IpAddr = host
         .parse()
-        .map_err(|e| SonusError::Config(format!("Invalid socket address: {e}")))?;
+        .map_err(|e| SonusError::Config(format!("Invalid host IP '{host}': {e}")))?;
+    let bind_addr = if target_ip.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let local_socket = UdpSocket::bind(bind_addr).await?;
+    let target_addr = SocketAddr::new(target_ip, setup_resp.server_data_port);
 
     let mut cipher = AirPlayAudioCipher::new(&audio_shk);
     let mut packetizer = Packetizer::new(rtsp.session_id() as u32);

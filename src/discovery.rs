@@ -477,7 +477,50 @@ pub fn deduplicate_devices(devices: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevi
         }
     }
 
-    map.into_values().collect()
+    let mut result: Vec<DiscoveredDevice> = map.into_values().collect();
+    // Deterministically prioritize IPv4 addresses ahead of IPv6 so RAOP UDP streaming
+    // and IPv4 LAN firewall rules never randomly select an IPv6 entry over IPv4.
+    result.sort_by(|a, b| {
+        let a_v4 = a.ip.parse::<Ipv4Addr>().is_ok();
+        let b_v4 = b.ip.parse::<Ipv4Addr>().is_ok();
+        b_v4.cmp(&a_v4)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ip.cmp(&b.ip))
+            .then_with(|| a.port.cmp(&b.port))
+    });
+    result
+}
+
+/// Select the best AirPlay 2 / HomePod target from discovered devices.
+///
+/// Always prefers IPv4 matches (matching `preferred_name`, then `AudioAccessory` HomePod models,
+/// then first IPv4 device) before falling back to IPv6 entries.
+pub fn select_preferred_device<'a>(
+    devices: &'a [DiscoveredDevice],
+    preferred_name: &str,
+) -> Option<&'a DiscoveredDevice> {
+    let is_ipv4 = |d: &&DiscoveredDevice| d.ip.parse::<Ipv4Addr>().is_ok();
+
+    devices
+        .iter()
+        .find(|d| is_ipv4(d) && d.name.eq_ignore_ascii_case(preferred_name))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| is_ipv4(d) && d.model.starts_with("AudioAccessory"))
+        })
+        .or_else(|| devices.iter().find(is_ipv4))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(preferred_name))
+        })
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.model.starts_with("AudioAccessory"))
+        })
+        .or_else(|| devices.first())
 }
 
 /// Discovers Apple HomePod and AirPlay 2 targets across the local network.
@@ -1286,6 +1329,37 @@ mod tests {
         assert_eq!(deduped[0].device_id, "AA:BB:CC:11:22:33");
         assert_eq!(deduped[0].features, "0x4A7FCA00,0x3C356BD0");
         assert_eq!(deduped[0].os_version, "27.2");
+    }
+
+    #[test]
+    fn test_deduplicate_devices_prioritizes_ipv4() {
+        let ipv6_dev = DiscoveredDevice {
+            name: "Office".to_string(),
+            ip: "fd00::1234:5678".to_string(),
+            port: 7000,
+            model: "AudioAccessory5,1".to_string(),
+            device_id: "AA:BB:CC:11:22:33".to_string(),
+            features: "".to_string(),
+            os_version: "27.2.1".to_string(),
+        };
+        let ipv4_dev = DiscoveredDevice {
+            name: "Office".to_string(),
+            ip: "192.0.2.100".to_string(),
+            port: 7000,
+            model: "AudioAccessory5,1".to_string(),
+            device_id: "AA:BB:CC:11:22:33".to_string(),
+            features: "".to_string(),
+            os_version: "27.2.1".to_string(),
+        };
+
+        let deduped = deduplicate_devices(vec![ipv6_dev.clone(), ipv4_dev.clone()]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].ip, "192.0.2.100");
+        assert_eq!(deduped[1].ip, "fd00::1234:5678");
+
+        let candidates = [ipv6_dev, ipv4_dev];
+        let selected = select_preferred_device(&candidates, "Office").unwrap();
+        assert_eq!(selected.ip, "192.0.2.100");
     }
 
     #[test]
