@@ -25,8 +25,7 @@ print_usage() {
     echo -e "${BOLD}Usage:${NC} $(basename "$0") [OPTIONS]"
     echo ""
     echo -e "${BOLD}Options:${NC}"
-    echo -e "  ${CYAN}--enable${NC}          Automatically stop legacy Python audio service (homelab-homepod-audio)"
-    echo -e "                    and enable + start the production sonus.service systemd unit."
+    echo -e "  ${CYAN}--enable${NC}          Enable and start the production sonus.service systemd user unit."
     echo -e "  ${CYAN}--no-build${NC}        Skip compilation and use existing target/release/sonus binary."
     echo -e "  ${CYAN}-h, --help${NC}        Show this help message and exit."
     echo ""
@@ -154,21 +153,9 @@ systemctl --user daemon-reload
 echo -e "${GREEN}[✓] Installed ${SYSTEMD_USER_DIR}/sonus.service & reloaded daemon${NC}"
 
 # ------------------------------------------------------------------------------
-# Step 5: Service Migration & Activation (--enable)
+# Step 5: Service Activation (--enable)
 # ------------------------------------------------------------------------------
 if [ "$ENABLE_SERVICE" = true ]; then
-    echo -e "${CYAN}[*] Migration flag --enable detected. Performing clean handover...${NC}"
-
-    # Stop and disable legacy Python audio driver if running
-    if systemctl --user is-active --quiet homelab-homepod-audio.service 2>/dev/null; then
-        echo -e "${YELLOW}[!] Stopping legacy Python service (homelab-homepod-audio.service)...${NC}"
-        systemctl --user stop homelab-homepod-audio.service || true
-    fi
-    if systemctl --user is-enabled --quiet homelab-homepod-audio.service 2>/dev/null; then
-        echo -e "${YELLOW}[!] Disabling legacy Python service autostart...${NC}"
-        systemctl --user disable homelab-homepod-audio.service || true
-    fi
-
     # Enable and start/restart production sonus-rs service
     echo -e "${CYAN}[*] Enabling and starting sonus.service...${NC}"
     systemctl --user enable sonus.service

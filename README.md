@@ -324,7 +324,7 @@ Configuration can be provided via `~/.config/sonus/profile.json` or standard env
   "homepod_name": "Office",
   "sink_name": "HomePod",
   "dacp_port": 3689,
-  "dacp_id": "484F4D454C414231",
+  "dacp_id": "534F4E5553525331",
   "latency_frames": 11025,
   "idle_timeout_secs": 60
 }
@@ -338,7 +338,7 @@ Configuration can be provided via `~/.config/sonus/profile.json` or standard env
 | `HOMEPOD_NAME` | `Office` | Human-readable room/speaker label |
 | `HOMEPOD_SINK_NAME` | `HomePod` | Target PipeWire loopback sink node name |
 | `HOMEPOD_DACP_PORT` | `3689` | Local TCP port for embedded DACP touch server |
-| `HOMEPOD_DACP_ID` | `484F4D454C414231` | DACP Active-Remote identifier hex string |
+| `HOMEPOD_DACP_ID` | `534F4E5553525331` | DACP Active-Remote identifier hex string |
 | `RUST_LOG` | `info,sonus=debug` | Tracing filter level |
 
 ---

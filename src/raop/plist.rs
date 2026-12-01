@@ -270,10 +270,13 @@ pub fn build_mr_supported_commands_plist() -> Result<Vec<u8>, SonusError> {
     for &cmd in &commands {
         let mut cmd_dict = Dictionary::new();
         cmd_dict.insert(
-            "kCommandInfoCommandKey".to_string(),
+            "kMRMediaRemoteCommand".to_string(),
             Value::Integer(cmd.into()),
         );
-        cmd_dict.insert("kCommandInfoEnabledKey".to_string(), Value::Boolean(true));
+        cmd_dict.insert(
+            "kMRMediaRemoteCommandInfoEnabledKey".to_string(),
+            Value::Boolean(true),
+        );
         cmd_array.push(Value::Dictionary(cmd_dict));
     }
 
@@ -284,10 +287,6 @@ pub fn build_mr_supported_commands_plist() -> Result<Vec<u8>, SonusError> {
     );
 
     let mut root_dict = Dictionary::new();
-    root_dict.insert(
-        "type".to_string(),
-        Value::String("updateMRSupportedCommands".to_string()),
-    );
     root_dict.insert(
         "command".to_string(),
         Value::String("updateMRSupportedCommands".to_string()),
@@ -300,47 +299,45 @@ pub fn build_mr_supported_commands_plist() -> Result<Vec<u8>, SonusError> {
     Ok(output)
 }
 
-/// Builds the `updateMRNowPlayingInfo` binary plist informing the HomePod of active track metadata.
+/// Builds the `updateMRNowPlayingInfo` binary plist informing the HomePod of active track metadata and playback rate.
 pub fn build_mr_now_playing_plist(
     title: &str,
     artist: &str,
     album: &str,
     playback_rate: f64,
 ) -> Result<Vec<u8>, SonusError> {
-    let mut info_dict = Dictionary::new();
-    info_dict.insert(
+    let mut inner_params = Dictionary::new();
+    inner_params.insert(
         "kMRMediaRemoteNowPlayingInfoTitle".to_string(),
         Value::String(title.to_string()),
     );
-    info_dict.insert(
+    inner_params.insert(
         "kMRMediaRemoteNowPlayingInfoArtist".to_string(),
         Value::String(artist.to_string()),
     );
-    info_dict.insert(
+    inner_params.insert(
         "kMRMediaRemoteNowPlayingInfoAlbum".to_string(),
         Value::String(album.to_string()),
     );
-    info_dict.insert(
+    inner_params.insert(
         "kMRMediaRemoteNowPlayingInfoPlaybackRate".to_string(),
         Value::Real(playback_rate),
     );
 
-    // Standard simplified keys for broad compatibility
-    info_dict.insert("title".to_string(), Value::String(title.to_string()));
-    info_dict.insert("artist".to_string(), Value::String(artist.to_string()));
-    info_dict.insert("album".to_string(), Value::String(album.to_string()));
-    info_dict.insert("playbackRate".to_string(), Value::Real(playback_rate));
+    let mut outer_params = Dictionary::new();
+    outer_params.insert("type".to_string(), Value::String("npi-text".to_string()));
+    outer_params.insert("params".to_string(), Value::Dictionary(inner_params));
+    outer_params.insert(
+        "mergePolicy".to_string(),
+        Value::String("replace".to_string()),
+    );
 
     let mut root_dict = Dictionary::new();
-    root_dict.insert(
-        "type".to_string(),
-        Value::String("updateMRNowPlayingInfo".to_string()),
-    );
     root_dict.insert(
         "command".to_string(),
         Value::String("updateMRNowPlayingInfo".to_string()),
     );
-    root_dict.insert("params".to_string(), Value::Dictionary(info_dict));
+    root_dict.insert("params".to_string(), Value::Dictionary(outer_params));
 
     let root_val = Value::Dictionary(root_dict);
     let mut output = Vec::new();
@@ -412,7 +409,7 @@ mod tests {
         let val = Value::from_reader(cursor).unwrap();
         let root = val.as_dictionary().unwrap();
         assert_eq!(
-            root.get("type").unwrap().as_string().unwrap(),
+            root.get("command").unwrap().as_string().unwrap(),
             "updateMRSupportedCommands"
         );
 
@@ -435,11 +432,17 @@ mod tests {
         let val = Value::from_reader(cursor).unwrap();
         let root = val.as_dictionary().unwrap();
         assert_eq!(
-            root.get("type").unwrap().as_string().unwrap(),
+            root.get("command").unwrap().as_string().unwrap(),
             "updateMRNowPlayingInfo"
         );
 
-        let params = root.get("params").unwrap().as_dictionary().unwrap();
+        let outer = root.get("params").unwrap().as_dictionary().unwrap();
+        assert_eq!(outer.get("type").unwrap().as_string().unwrap(), "npi-text");
+        assert_eq!(
+            outer.get("mergePolicy").unwrap().as_string().unwrap(),
+            "replace"
+        );
+        let params = outer.get("params").unwrap().as_dictionary().unwrap();
         assert_eq!(
             params
                 .get("kMRMediaRemoteNowPlayingInfoTitle")

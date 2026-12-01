@@ -643,8 +643,8 @@ async fn run_active_airplay_session(
         .await
         .unwrap_or_else(|_| sonus_rs::mpris::TrackMetadata {
             title: "Linux System Audio".to_string(),
-            artist: "Homelab".to_string(),
-            album: "PipeWire Stream".to_string(),
+            artist: "PipeWire".to_string(),
+            album: "AirPlay 2 Stream".to_string(),
             playing: true,
         });
     let _ = rtsp
@@ -673,6 +673,21 @@ async fn run_active_airplay_session(
     // Wrap RtspClient in Arc<Mutex> for concurrent feedback, volume, and metadata updates
     let rtsp = Arc::new(Mutex::new(rtsp));
 
+    // Activate HomePod MediaRemote touch surface (updateMRSupportedCommands + updateMRNowPlayingInfo)
+    // 300ms after RECORD/FLUSH once the stream is established.
+    {
+        let rtsp_mr = Arc::clone(&rtsp);
+        let init_meta = initial_meta.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut r = rtsp_mr.lock().await;
+            let _ = r.send_mr_supported_commands().await;
+            let _ = r
+                .send_mr_now_playing(&init_meta.title, &init_meta.artist, &init_meta.album, 1.0)
+                .await;
+        });
+    }
+
     // Spawn EventChannel event consumer (handles physical HomePod + / - dvlc and Play/Pause taps!)
     let sink_for_ev = conf.sink_name.clone();
     let suppress_ev = Arc::clone(&suppress_echo_until_ms);
@@ -681,14 +696,32 @@ async fn run_active_airplay_session(
         while let Some(ev) = hp_ev_rx.recv().await {
             match ev {
                 HomePodEvent::Play => {
-                    info!("[HomePod Touch] Play -> MPRIS Play");
-                    tokio::task::spawn_blocking(|| {
-                        dispatch_mpris_command("Play");
-                    });
                     let meta = tokio::task::spawn_blocking(get_active_player_metadata)
                         .await
                         .ok();
-                    if let Some(m) = meta {
+                    let was_playing = meta.as_ref().map(|m| m.playing).unwrap_or(false);
+                    if was_playing {
+                        info!(
+                            "[HomePod Touch] Play received while already playing -> toggling MPRIS Pause"
+                        );
+                        tokio::task::spawn_blocking(|| {
+                            dispatch_mpris_command("Pause");
+                        });
+                        let mut r = rtsp_for_ev.lock().await;
+                        let _ = r
+                            .send_mr_now_playing("Linux System Audio", "PipeWire", "Paused", 0.0)
+                            .await;
+                    } else {
+                        info!("[HomePod Touch] Play -> MPRIS Play");
+                        tokio::task::spawn_blocking(|| {
+                            dispatch_mpris_command("Play");
+                        });
+                        let m = meta.unwrap_or_else(|| sonus_rs::mpris::TrackMetadata {
+                            title: "Linux System Audio".to_string(),
+                            artist: "PipeWire".to_string(),
+                            album: "AirPlay 2 Stream".to_string(),
+                            playing: true,
+                        });
                         let mut r = rtsp_for_ev.lock().await;
                         let _ = r
                             .send_mr_now_playing(&m.title, &m.artist, &m.album, 1.0)
@@ -696,20 +729,58 @@ async fn run_active_airplay_session(
                     }
                 }
                 HomePodEvent::Pause => {
-                    info!("[HomePod Touch] Pause -> MPRIS Pause");
-                    tokio::task::spawn_blocking(|| {
-                        dispatch_mpris_command("Pause");
-                    });
-                    let mut r = rtsp_for_ev.lock().await;
-                    let _ = r
-                        .send_mr_now_playing("Linux System Audio", "Homelab", "Paused", 0.0)
-                        .await;
+                    let meta = tokio::task::spawn_blocking(get_active_player_metadata)
+                        .await
+                        .ok();
+                    let was_playing = meta.as_ref().map(|m| m.playing).unwrap_or(true);
+                    if was_playing {
+                        info!("[HomePod Touch] Pause -> MPRIS Pause");
+                        tokio::task::spawn_blocking(|| {
+                            dispatch_mpris_command("Pause");
+                        });
+                        let mut r = rtsp_for_ev.lock().await;
+                        let _ = r
+                            .send_mr_now_playing("Linux System Audio", "PipeWire", "Paused", 0.0)
+                            .await;
+                    } else {
+                        info!(
+                            "[HomePod Touch] Pause received while already paused -> toggling MPRIS Play"
+                        );
+                        tokio::task::spawn_blocking(|| {
+                            dispatch_mpris_command("Play");
+                        });
+                        let m = meta.unwrap_or_else(|| sonus_rs::mpris::TrackMetadata {
+                            title: "Linux System Audio".to_string(),
+                            artist: "PipeWire".to_string(),
+                            album: "AirPlay 2 Stream".to_string(),
+                            playing: true,
+                        });
+                        let mut r = rtsp_for_ev.lock().await;
+                        let _ = r
+                            .send_mr_now_playing(&m.title, &m.artist, &m.album, 1.0)
+                            .await;
+                    }
                 }
                 HomePodEvent::PlayPause => {
+                    let meta = tokio::task::spawn_blocking(get_active_player_metadata)
+                        .await
+                        .ok();
+                    let was_playing = meta.as_ref().map(|m| m.playing).unwrap_or(true);
                     info!("[HomePod Touch] PlayPause -> MPRIS PlayPause");
                     tokio::task::spawn_blocking(|| {
                         dispatch_mpris_command("PlayPause");
                     });
+                    let new_rate = if was_playing { 0.0 } else { 1.0 };
+                    let m = meta.unwrap_or_else(|| sonus_rs::mpris::TrackMetadata {
+                        title: "Linux System Audio".to_string(),
+                        artist: "PipeWire".to_string(),
+                        album: "AirPlay 2 Stream".to_string(),
+                        playing: !was_playing,
+                    });
+                    let mut r = rtsp_for_ev.lock().await;
+                    let _ = r
+                        .send_mr_now_playing(&m.title, &m.artist, &m.album, new_rate)
+                        .await;
                 }
                 HomePodEvent::Stop => {
                     info!("[HomePod Touch] Stop -> MPRIS Stop");
@@ -834,7 +905,7 @@ async fn run_active_airplay_session(
             tokio::spawn(async move {
                 let mut r = rtsp_clone.lock().await;
                 let _ = r
-                    .send_mr_now_playing("Linux System Audio", "Homelab", "Paused", 0.0)
+                    .send_mr_now_playing("Linux System Audio", "PipeWire", "Paused", 0.0)
                     .await;
             });
         }

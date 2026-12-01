@@ -93,7 +93,7 @@ pub fn parse_command_bplist(body: &[u8]) -> Option<HomePodEvent> {
         return None;
     }
 
-    // 3. Check MediaRemote numerical command codes (mrCommand / kMRMediaRemoteCommand / command)
+    // 3. Check MediaRemote numerical command codes (modernMediaRemoteCommand / mrCommand / kMRMediaRemoteCommand / command)
     let cmd_code = extract_command_code(root);
     if let Some(code) = cmd_code {
         match code {
@@ -107,21 +107,28 @@ pub fn parse_command_bplist(body: &[u8]) -> Option<HomePodEvent> {
                 let pos = extract_seek_position(root).unwrap_or(0.0);
                 return Some(HomePodEvent::SeekTo(pos));
             }
-            _ => return None,
+            _ => {}
         }
     }
 
-    // 4. Check string command representations
-    let action_str = command_str.or(type_str).or(value_str)?;
-    match action_str.to_ascii_lowercase().as_str() {
-        "play" => Some(HomePodEvent::Play),
-        "pause" => Some(HomePodEvent::Pause),
-        "playpause" | "toggle" => Some(HomePodEvent::PlayPause),
-        "stop" => Some(HomePodEvent::Stop),
-        "next" | "nexttrack" => Some(HomePodEvent::Next),
-        "previous" | "prevtrack" => Some(HomePodEvent::Previous),
-        _ => None,
+    // 4. Check string command representations across value, command, and type
+    for candidate in [value_str, command_str, type_str].into_iter().flatten() {
+        match candidate.to_ascii_lowercase().as_str() {
+            "play" => return Some(HomePodEvent::Play),
+            "paus" | "pause" => return Some(HomePodEvent::Pause),
+            "playpause" | "toggle" => return Some(HomePodEvent::PlayPause),
+            "stop" => return Some(HomePodEvent::Stop),
+            "next" | "nextitem" | "nexttrack" => return Some(HomePodEvent::Next),
+            "prev" | "previtem" | "previous" | "prevtrack" => return Some(HomePodEvent::Previous),
+            _ => {}
+        }
     }
+
+    if type_str == Some("sendMediaRemoteCommand") || command_str == Some("sendMediaRemoteCommand") {
+        return Some(HomePodEvent::PlayPause);
+    }
+
+    None
 }
 
 /// Helper extracting float/int volume values into `HomePodEvent::VolumePercent(0..=100)`.
@@ -144,26 +151,50 @@ fn parse_volume_value(val: &Value) -> Option<HomePodEvent> {
     Some(HomePodEvent::VolumePercent(pct))
 }
 
-/// Helper extracting MediaRemote integer command IDs from nested plist structures.
+/// Helper extracting MediaRemote integer command IDs (either integer or string digits) from nested plist structures.
 fn extract_command_code(root: &plist::Dictionary) -> Option<u32> {
-    for key in &["mrCommand", "kMRMediaRemoteCommand", "command"] {
-        if let Some(v) = root.get(key).and_then(|v| v.as_unsigned_integer()) {
-            return Some(v as u32);
+    let parse_val = |v: &Value| -> Option<u32> {
+        if let Some(u) = v.as_unsigned_integer() {
+            return Some(u as u32);
+        }
+        if let Some(i) = v.as_signed_integer() {
+            if i >= 0 {
+                return Some(i as u32);
+            }
+        }
+        if let Some(s) = v.as_string() {
+            if let Ok(parsed) = s.trim().parse::<u32>() {
+                return Some(parsed);
+            }
+        }
+        None
+    };
+
+    let keys = [
+        "modernMediaRemoteCommand",
+        "mrCommand",
+        "kMRMediaRemoteCommand",
+        "command",
+    ];
+
+    for key in &keys {
+        if let Some(v) = root.get(*key).and_then(parse_val) {
+            return Some(v);
         }
     }
 
     if let Some(params) = root.get("params").and_then(|v| v.as_dictionary()) {
-        for key in &["mrCommand", "kMRMediaRemoteCommand", "command"] {
-            if let Some(v) = params.get(key).and_then(|v| v.as_unsigned_integer()) {
-                return Some(v as u32);
+        for key in &keys {
+            if let Some(v) = params.get(*key).and_then(parse_val) {
+                return Some(v);
             }
         }
     }
 
     if let Some(val_dict) = root.get("value").and_then(|v| v.as_dictionary()) {
-        for key in &["mrCommand", "kMRMediaRemoteCommand", "command"] {
-            if let Some(v) = val_dict.get(key).and_then(|v| v.as_unsigned_integer()) {
-                return Some(v as u32);
+        for key in &keys {
+            if let Some(v) = val_dict.get(*key).and_then(parse_val) {
+                return Some(v);
             }
         }
     }
@@ -446,5 +477,40 @@ mod tests {
 
         let event = parse_command_bplist(&body).unwrap();
         assert_eq!(event, HomePodEvent::SeekTo(123.45));
+    }
+
+    #[test]
+    fn test_parse_modern_media_remote_command_string_and_paus() {
+        // Exact audioOS 27 HomePod top-surface pause tap payload:
+        // {'modernMediaRemoteCommand': '1', 'value': 'paus', 'type': 'sendMediaRemoteCommand'}
+        let mut root_pause = Dictionary::new();
+        root_pause.insert(
+            "modernMediaRemoteCommand".to_string(),
+            Value::String("1".to_string()),
+        );
+        root_pause.insert("value".to_string(), Value::String("paus".to_string()));
+        root_pause.insert(
+            "type".to_string(),
+            Value::String("sendMediaRemoteCommand".to_string()),
+        );
+        let mut body_pause = Vec::new();
+        plist::to_writer_binary(&mut body_pause, &Value::Dictionary(root_pause)).unwrap();
+        assert_eq!(parse_command_bplist(&body_pause), Some(HomePodEvent::Pause));
+
+        // Exact audioOS 27 HomePod top-surface play tap payload:
+        // {'modernMediaRemoteCommand': '0', 'value': 'play', 'type': 'sendMediaRemoteCommand'}
+        let mut root_play = Dictionary::new();
+        root_play.insert(
+            "modernMediaRemoteCommand".to_string(),
+            Value::String("0".to_string()),
+        );
+        root_play.insert("value".to_string(), Value::String("play".to_string()));
+        root_play.insert(
+            "type".to_string(),
+            Value::String("sendMediaRemoteCommand".to_string()),
+        );
+        let mut body_play = Vec::new();
+        plist::to_writer_binary(&mut body_play, &Value::Dictionary(root_play)).unwrap();
+        assert_eq!(parse_command_bplist(&body_play), Some(HomePodEvent::Play));
     }
 }
