@@ -515,7 +515,11 @@ pub fn select_preferred_device<'a>(
                 .iter()
                 .find(|d| d.name.eq_ignore_ascii_case(preferred_name))
         })
-        .or_else(|| devices.iter().find(|d| d.model.starts_with("AudioAccessory")))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.model.starts_with("AudioAccessory"))
+        })
         .or_else(|| devices.first())
 }
 
